@@ -54,6 +54,17 @@ def search(q: str = Query(min_length=1), k: int = Query(12, ge=1, le=50),
     return results
 
 
+@app.get("/internal/videos/{vid}")
+def video_location(vid: int):
+    """Where the file is on disk, for the Java backend, which streams it itself."""
+    db = vrag.connect()
+    row = db.execute("SELECT path FROM videos WHERE id=?", (vid,)).fetchone()
+    db.close()
+    if not row:
+        raise HTTPException(404, "Video not found")
+    return {"path": row["path"]}
+
+
 @app.get("/video/{vid}")
 def video(vid: int):
     db = vrag.connect()
