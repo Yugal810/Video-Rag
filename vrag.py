@@ -1,0 +1,255 @@
+"""Video RAG for CCTV: find when something happened in hours of footage.
+
+  python vrag.py index  <video or folder> [...]   build / resume the index
+  python vrag.py search "a red car"               print matching timestamps
+  python vrag.py list                             show indexed videos
+"""
+import argparse
+import io
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+import av
+import numpy as np
+from PIL import Image
+
+from detect import Detector, colour_variants, iou, query_labels
+
+ROOT = Path(__file__).parent
+MODELS = str(ROOT / "models")
+DB = Path(os.environ.get("VRAG_DB", ROOT / "data" / "index.db"))
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".mpg", ".mpeg", ".wmv", ".flv", ".dav"}
+
+CLIP_VISION = "Qdrant/clip-ViT-B-32-vision"
+CLIP_TEXT = "Qdrant/clip-ViT-B-32-text"
+SPEECH_TEXT = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+CHUNK_SEC = 600      # audio is transcribed in 10-minute pieces to bound memory
+WINDOW_SEC = 12      # speech segments are grouped into passages of about this length
+SCENE_SEC = 10       # the whole scene is described at most this often
+MERGE_SEC = 5        # hits closer than this are shown as one moment
+# Cosine similarity ranges mapped to a 0..1 score: (no match, strong match).
+VISUAL_RANGE = (0.20, 0.32)
+SPEECH_RANGE = (0.20, 0.75)
+SAME_EVENT = 0.8     # neighbours scoring at least this fraction of the best hit extend its event
+WEAK = 0.40          # below this a result is flagged as probably not a match
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS videos(
+  id INTEGER PRIMARY KEY, path TEXT UNIQUE, size INTEGER, mtime REAL, duration REAL,
+  started TEXT, visual_pos REAL DEFAULT 0,
+  visual_done INTEGER DEFAULT 0, speech_done INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS frames(
+  id INTEGER PRIMARY KEY, video_id INTEGER, t REAL, t_end REAL, emb BLOB);
+CREATE TABLE IF NOT EXISTS objects(
+  id INTEGER PRIMARY KEY, video_id INTEGER, t REAL, t_end REAL, label TEXT, conf REAL, box TEXT, emb BLOB);
+CREATE TABLE IF NOT EXISTS shots(
+  id INTEGER PRIMARY KEY, video_id INTEGER, t REAL, thumb BLOB);
+CREATE TABLE IF NOT EXISTS speech(
+  id INTEGER PRIMARY KEY, video_id INTEGER, t REAL, t_end REAL, text TEXT, emb BLOB);
+CREATE INDEX IF NOT EXISTS frames_video ON frames(video_id);
+CREATE INDEX IF NOT EXISTS objects_video ON objects(video_id);
+CREATE INDEX IF NOT EXISTS shots_time ON shots(video_id, t);
+CREATE INDEX IF NOT EXISTS speech_video ON speech(video_id);
+"""
+
+
+def connect():
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")  # search keeps working while indexing
+    db.executescript(SCHEMA)
+    return db
+
+
+def hms(t):
+    t = int(t)
+    return f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"
+
+
+def start_from_name(name):
+    """Recorders usually put the start time in the file name, e.g. ch01_20261227_083000.mp4"""
+    m = re.search(r"(?<!\d)(20\d\d)[-_.]?(\d\d)[-_.]?(\d\d)[-_T .]*(\d\d)[-_.:]?(\d\d)[-_.:]?(\d\d)(?!\d{3})", name)
+    try:
+        return datetime(*map(int, m.groups())).isoformat(" ") if m else None
+    except ValueError:
+        return None
+
+
+def clock(started, t):
+    return (datetime.fromisoformat(started) + timedelta(seconds=int(t))).isoformat(" ") if started else None
+
+
+def normalize(vectors):
+    v = np.asarray(vectors, dtype=np.float32)
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+
+
+# ---------------------------------------------------------------- indexing
+
+def sample_frames(path, every, begin=0.0):
+    """Yield (seconds, PIL image) roughly every `every` seconds."""
+    with av.open(str(path)) as c:
+        stream = c.streams.video[0]
+        stream.codec_context.thread_type = "AUTO"
+        # Frames nothing else depends on can be skipped without decoding.
+        stream.codec_context.skip_frame = "NONREF"
+        origin = (c.start_time or 0) / av.time_base
+        if begin:
+            c.seek(int((begin + origin) * av.time_base))
+        due = begin
+        for frame in c.decode(stream):
+            if frame.time is None:
+                continue
+            t = max(frame.time - origin, 0.0)
+            if t < due:
+                continue
+            due = t + every
+            scale = 1080 / min(frame.width, frame.height)
+            if scale < 1:
+                frame = frame.reformat(round(frame.width * scale), round(frame.height * scale))
+            img = frame.to_image()
+            if frame.rotation:
+                img = img.rotate(frame.rotation, expand=True)
+            yield t, img
+
+
+def scene_crops(img):
+    """Two overlapping squares covering a wide/tall frame (CLIP only sees squares)."""
+    w, h = img.size
+    s = min(w, h)
+    return [img.crop(b).resize((224, 224), Image.Resampling.BICUBIC)
+            for b in ((0, 0, s, s), (w - s, h - s, w, h))]
+
+
+def square_crop(img, box):
+    """The box alone, padded to a square with grey. Showing the surroundings instead
+    would let a neighbour's clothes match."""
+    mx, my = (box[2] - box[0]) * 0.05 + 1, (box[3] - box[1]) * 0.05 + 1
+    cut = img.crop((max(int(box[0] - mx), 0), max(int(box[1] - my), 0),
+                    min(int(box[2] + mx) + 1, img.width), min(int(box[3] + my) + 1, img.height)))
+    side = max(cut.size)
+    canvas = Image.new("RGB", (side, side), (114, 114, 114))
+    canvas.paste(cut, ((side - cut.width) // 2, (side - cut.height) // 2))
+    return canvas.resize((224, 224), Image.Resampling.BICUBIC)
+
+
+GRID = (64, 36)      # motion is measured on this many blocks across the frame
+
+
+def index_visual(db, vid, path, duration, every, clip, detector, begin):
+    """Index changed frames only: the objects in them, plus the whole scene now and then."""
+    for table in ("frames", "objects", "shots"):
+        db.execute(f"DELETE FROM {table} WHERE video_id=? AND t>=?", (vid, begin))
+    if begin:
+        print(f"  resuming at {hms(begin)}")
+    pending = []         # (table, row values, images) waiting to be embedded
+    tracks = []          # objects in view: [label, box, time last seen, row]
+    last_grid, last_scene, last_frame_id = None, None, None
+    seen = changed = count = 0
+    last_seen = None     # time of the previous sampled frame
+    t, began = begin, time.time()
+
+    def flush(position):
+        nonlocal last_frame_id
+        images = [i for p in pending for i in p[2]]
+        embs = iter(normalize(list(clip.embed(images, batch_size=16)))) if images else iter(())
+        for table, values, imgs in pending:
+            emb = np.stack([next(embs) for _ in imgs]).tobytes()
+            if table == "frames":
+                if last_frame_id:
+                    db.execute("UPDATE frames SET t_end=? WHERE id=?", (values["t"], last_frame_id))
+                last_frame_id = db.execute(
+                    "INSERT INTO frames(video_id,t,t_end,emb) VALUES(?,?,?,?)",
+                    (vid, values["t"], values["t"], emb)).lastrowid
+            else:
+                values["id"] = db.execute(
+                    "INSERT INTO objects(video_id,t,t_end,label,conf,box,emb) VALUES(?,?,?,?,?,?,?)",
+                    (vid, values["t"], values["t_end"], values["label"], values["conf"],
+                     values["box"], emb)).lastrowid
+        pending.clear()
+        for track in tracks:
+            if track[3].get("id"):
+                db.execute("UPDATE objects SET t_end=? WHERE id=?", (track[2], track[3]["id"]))
+            track[3]["t_end"] = track[2]
+        db.execute("UPDATE videos SET visual_pos=? WHERE id=?", (position, vid))
+        db.commit()
+
+    for t, img in sample_frames(path, every, begin):
+        seen += 1
+        if seen % 20 == 0:
+            progress("visual", t, duration, began, begin)
+        grid = np.asarray(img.convert("L").resize(GRID, Image.Resampling.BOX), dtype=np.int16)
+        moved = np.ones_like(grid, bool) if last_grid is None else np.abs(grid - last_grid) > 12
+        if not moved.any():
+            for k in tracks:             # nothing moved, so whatever was there still is
+                if k[2] == last_seen:
+                    k[2] = t
+            last_seen = t
+            if seen % 300 == 0:
+                flush(t)
+            continue
+        first, last_grid, last_seen = last_grid is None, grid, t
+        changed += 1
+
+        ys, xs = np.nonzero(moved)
+        bw, bh = img.width / GRID[0], img.height / GRID[1]
+        zoom = (max(int((xs.min() - 2) * bw), 0), max(int((ys.min() - 2) * bh), 0),
+                min(int((xs.max() + 3) * bw), img.width), min(int((ys.max() + 3) * bh), img.height))
+        area = (zoom[2] - zoom[0]) * (zoom[3] - zoom[1]) / (img.width * img.height)
+        found = detector(img, zoom if area < 0.4 else None)
+
+        stored = False
+        # Tolerate missed detections, longer for things that have proved to be parked.
+        tracks = [k for k in tracks if t - k[2] <= (60 if k[2] - k[3]["t"] > 15 else 3 * every)]
+        for label, conf, box in found:
+            x1, y1 = int(max(box[0] / bw - 1, 0)), int(max(box[1] / bh - 1, 0))
+            moved[y1:int(box[3] / bh) + 2, x1:int(box[2] / bw) + 2] = False
+            same = [k for k in tracks if k[0] == label]
+            overlap = iou(box, np.array([k[1] for k in same])) if same else np.zeros(1)
+            if overlap.max() > 0.6:      # still in the same place: extend, don't repeat
+                same[int(overlap.argmax())][2] = t
+                continue
+            norm = box / [img.width, img.height, img.width, img.height]
+            row = {"t": t, "t_end": t, "label": label, "conf": conf,
+                   "box": ",".join(f"{v:.4f}" for v in norm)}
+            tracks.append([label, box, t, row])
+            pending.append(("objects", row, [square_crop(img, box)]))
+            stored = True
+            count += 1
+        # Movement the detector has no name for (smoke, a falling box, an odd angle).
+        if not first and moved.sum() >= 3:
+            ys, xs = np.nonzero(moved)
+            box = np.array([xs.min() * bw, ys.min() * bh, (xs.max() + 1) * bw, (ys.max() + 1) * bh])
+            norm = box / [img.width, img.height, img.width, img.height]
+            pending.append(("objects", {"t": t, "t_end": t, "label": "motion", "conf": 0.0,
+                                        "box": ",".join(f"{v:.4f}" for v in norm)}, [square_crop(img, box)]))
+            stored = True
+        if last_scene is None or t - last_scene >= SCENE_SEC:
+            last_scene = t
+            pending.append(("frames", {"t": t}, scene_crops(img)))
+            stored = True
+        if stored:
+            small, thumb = img.copy(), io.BytesIO()
+            small.thumbnail((480, 480))
+            small.save(thumb, "JPEG", quality=75)
+            db.execute("INSERT INTO shots(video_id,t,thumb) VALUES(?,?,?)", (vid, t, thumb.getvalue()))
+        if len(pending) >= 24:
+            flush(t + every / 2)
+    flush(t)
+    if last_frame_id:
+        db.execute("UPDATE frames SET t_end=? WHERE id=?", (max(duration, t), last_frame_id))
+    db.execute("UPDATE videos SET visual_done=1 WHERE id=?", (vid,))
+    db.commit()
+    print(f"\r  visual: {seen} frames sampled, {changed} with movement, {count} object sightings, "
+          f"{time.time() - began:.0f}s" + " " * 20)
+
+
