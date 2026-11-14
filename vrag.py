@@ -253,3 +253,118 @@ def index_visual(db, vid, path, duration, every, clip, detector, begin):
           f"{time.time() - began:.0f}s" + " " * 20)
 
 
+def audio_chunks(path):
+    """Yield (offset seconds, 16 kHz mono float32 samples) in bounded pieces."""
+    with av.open(str(path)) as c:
+        if not c.streams.audio:
+            return
+        origin = (c.start_time or 0) / av.time_base
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        parts, count, offset = [], 0, None
+        for frame in c.decode(c.streams.audio[0]):
+            if offset is None:
+                offset = max((frame.time or 0) - origin, 0.0)
+            for out in resampler.resample(frame):
+                samples = out.to_ndarray().reshape(-1)
+                parts.append(samples)
+                count += len(samples)
+            if count >= CHUNK_SEC * 16000:
+                yield offset, np.concatenate(parts).astype(np.float32) / 32768
+                parts, count, offset = [], 0, None
+        if count:
+            yield offset, np.concatenate(parts).astype(np.float32) / 32768
+
+
+def index_speech(db, vid, path, duration, whisper, embedder, language):
+    db.execute("DELETE FROM speech WHERE video_id=?", (vid,))
+    began, total = time.time(), 0
+    for offset, audio in audio_chunks(path):
+        segments, _ = whisper.transcribe(
+            audio, language=language, vad_filter=True, beam_size=1,
+            condition_on_previous_text=False)
+        passages = []
+        for s in segments:
+            text, start, end = s.text.strip(), offset + s.start, offset + s.end
+            if not text:
+                continue
+            last = passages[-1] if passages else None
+            if last and end - last[0] <= WINDOW_SEC and start - last[1] < 2:
+                last[1], last[2] = end, last[2] + " " + text
+            else:
+                passages.append([start, end, text])
+            progress("speech", end, duration, began)
+        if passages:
+            embs = normalize(list(embedder.embed([p[2] for p in passages])))
+            db.executemany(
+                "INSERT INTO speech(video_id,t,t_end,text,emb) VALUES(?,?,?,?,?)",
+                [(vid, *p, e.tobytes()) for p, e in zip(passages, embs)])
+            total += len(passages)
+    db.execute("UPDATE videos SET speech_done=1 WHERE id=?", (vid,))
+    db.commit()
+    print(f"\r  speech: {total} passages, {time.time() - began:.0f}s" + " " * 30)
+
+
+def progress(stage, t, duration, began, begin=0.0):
+    done = min(t / duration, 1) if duration else 0
+    left = (time.time() - began) * max(duration - t, 0) / (t - begin) if t > begin else 0
+    print(f"\r  {stage}: {done:4.0%} at {hms(t)}, about {hms(left)} left   ", end="", flush=True)
+
+
+def index(paths, every=1.0, speech=False, whisper_size="base", language=None, start=None):
+    from fastembed import ImageEmbedding, TextEmbedding
+
+    files = []
+    for p in map(Path, paths):
+        if p.is_dir():
+            files += sorted(f for f in p.rglob("*") if f.suffix.lower() in VIDEO_EXTS)
+        elif p.is_file():
+            files.append(p)
+        else:
+            print(f"Not found: {p}")
+    db = connect()
+    clip = detector = whisper = embedder = None
+    failed = 0
+    for n, f in enumerate(files, 1):
+        f = f.resolve()
+        print(f"[{n}/{len(files)}] {f.name}")
+        try:
+            st = f.stat()
+            row = db.execute("SELECT * FROM videos WHERE path=?", (str(f),)).fetchone()
+            if not row or (row["size"], row["mtime"]) != (st.st_size, st.st_mtime):
+                with av.open(str(f)) as c:
+                    if not c.streams.video:
+                        raise ValueError("no video stream")
+                    duration = (c.duration or 0) / av.time_base
+                db.execute(
+                    "INSERT INTO videos(path,size,mtime,duration) VALUES(?,?,?,?) "
+                    "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, "
+                    "duration=excluded.duration, visual_pos=0, visual_done=0, speech_done=0",
+                    (str(f), st.st_size, st.st_mtime, duration))
+                db.commit()
+                row = db.execute("SELECT * FROM videos WHERE path=?", (str(f),)).fetchone()
+            started = start or row["started"] or start_from_name(f.stem)
+            if started != row["started"]:
+                db.execute("UPDATE videos SET started=? WHERE id=?", (started, row["id"]))
+                db.commit()
+            if row["visual_done"] and (row["speech_done"] or not speech):
+                print("  already indexed")
+                continue
+            if not row["visual_done"]:
+                clip = clip or ImageEmbedding(CLIP_VISION, cache_dir=MODELS)
+                detector = detector or Detector(MODELS)
+                index_visual(db, row["id"], f, row["duration"], every, clip, detector, row["visual_pos"])
+            if speech and not row["speech_done"]:
+                if whisper is None:
+                    from faster_whisper import WhisperModel
+                    whisper = WhisperModel(whisper_size, device="auto", compute_type="int8",
+                                           download_root=MODELS)
+                    embedder = TextEmbedding(SPEECH_TEXT, cache_dir=MODELS)
+                index_speech(db, row["id"], f, row["duration"], whisper, embedder, language)
+        except (av.error.FFmpegError, OSError, ValueError) as e:
+            db.rollback()
+            failed += 1
+            print(f"\n  FAILED: {e}")
+    print(f"Done: {len(files) - failed} ok, {failed} failed.")
+    return failed
+
+
