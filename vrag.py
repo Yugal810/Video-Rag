@@ -368,3 +368,152 @@ def index(paths, every=1.0, speech=False, whisper_size="base", language=None, st
     return failed
 
 
+# ---------------------------------------------------------------- search
+
+def rescale(x, lo_hi):
+    lo, hi = lo_hi
+    return np.clip((x - lo) / (hi - lo), 0, 1)
+
+
+def words(text):
+    return set(re.findall(r"\w{3,}", text.lower()))
+
+
+class Searcher:
+    """Keeps embeddings in memory; reloads them when the index file changes."""
+
+    def __init__(self):
+        from fastembed import TextEmbedding
+        self.clip = TextEmbedding(CLIP_TEXT, cache_dir=MODELS)
+        self.speech = TextEmbedding(SPEECH_TEXT, cache_dir=MODELS)
+        self.stamp = None
+
+    def load(self):
+        db = connect()
+        stamp = tuple(db.execute(
+            "SELECT (SELECT max(id) FROM frames), (SELECT count(*) FROM frames),"
+            "(SELECT max(id) FROM objects), (SELECT count(*) FROM objects),"
+            "(SELECT max(id) FROM speech), (SELECT count(*) FROM speech), (SELECT group_concat(started) FROM videos)").fetchone())
+        if stamp != self.stamp:
+            self.videos = {r["id"]: r for r in db.execute("SELECT id,path,started FROM videos")}
+            self.frames, self.frame_emb = self._read(
+                db, "SELECT id,video_id,t,t_end,emb FROM frames ORDER BY id", (-1, 2, 512))
+            self.objects, self.object_emb = self._read(
+                db, "SELECT id,video_id,t,t_end,label,conf,box,emb FROM objects ORDER BY id", (-1, 512))
+            self.passages, self.speech_emb = self._read(
+                db, "SELECT id,video_id,t,t_end,text,emb FROM speech ORDER BY id", (-1, 384))
+            self.stamp = stamp
+        db.close()
+
+    @staticmethod
+    def _read(db, sql, shape):
+        rows, buf = [], bytearray()
+        for r in db.execute(sql):
+            buf += r["emb"]
+            rows.append({k: r[k] for k in r.keys() if k != "emb"})
+        return rows, np.frombuffer(buf, dtype=np.float32).reshape(shape)
+
+    def search(self, query, k=8, mode="all", video_id=None):
+        self.load()
+        hits = []
+        if mode != "speech" and (self.frames or self.objects):
+            q = normalize(next(iter(self.clip.embed([query]))))
+        if mode != "speech" and self.objects:
+            raw = self.object_emb @ q
+            score = self._object_scores(query, raw) * self._colour_check(query, self.object_emb)
+            hits += self._top(self.objects, raw, score, "object", k, video_id)
+        if mode != "speech" and self.frames:
+            raw = (self.frame_emb @ q).max(axis=1)
+            score = rescale(raw, VISUAL_RANGE) * self._colour_check(query, self.frame_emb).max(axis=1)
+            if query_labels(query)[0]:  # the detector should have found it
+                score = score * 0.7
+            hits += self._top(self.frames, raw, score, "visual", k, video_id)
+        if mode != "visual" and self.passages:
+            q = normalize(next(iter(self.speech.embed([query]))))
+            raw = self.speech_emb @ q
+            score = rescale(raw, SPEECH_RANGE)
+            wanted = words(query)
+            if wanted:  # exact words matter for names and terms embeddings miss
+                overlap = np.array([len(wanted & words(p["text"])) / len(wanted) for p in self.passages])
+                score = np.clip(score + 0.3 * overlap, 0, 1)
+            hits += self._top(self.passages, raw, score, "speech", k, video_id)
+
+        # A plain "person" is one event for as long as anyone is in view.
+        same_event = 0.6 if query_labels(query)[1] else SAME_EVENT
+        moments = []
+        for h in sorted(hits, key=lambda h: (-h["score"], -h["raw"])):
+            h["hi"] = min(h["t_end"], h["t"] + (2 if h["source"] == "object" else SCENE_SEC))  # a car parked all day must not absorb the day
+            for m in moments:
+                if m["video_id"] == h["video_id"] and h["t"] <= m["hi"] + MERGE_SEC \
+                        and h["hi"] >= m["t_start"] - MERGE_SEC:
+                    if h["score"] >= same_event * m["score"]:  # same event continuing: widen the span
+                        m["t_start"] = min(m["t_start"], h["t"])
+                        m["t_end"] = max(m["t_end"], h["t_end"])
+                        m["hi"] = max(m["hi"], h["hi"])
+                    if h["source"] not in m["sources"] and h["score"] >= WEAK:
+                        m["sources"].append(h["source"])
+                        m["score"] = min(1.0, m["score"] + 0.2 * h["score"])
+                        m["text"] = m["text"] or h.get("text")
+                    break
+            else:
+                moments.append({
+                    "video_id": h["video_id"], "video": self.videos[h["video_id"]]["path"],
+                    "clock": clock(self.videos[h["video_id"]]["started"], h["t"]), "hi": h["hi"],
+                    "label": h.get("label"), "box": h.get("box"),
+                    "t": h["t"], "t_start": h["t"], "t_end": h["t_end"], "time": hms(h["t"]),
+                    "score": h["score"], "raw": h["raw"], "sources": [h["source"]],
+                    "text": h.get("text")})
+        # Spans that grew until they touch are one continuous event.
+        moments.sort(key=lambda m: (m["video_id"], m["t_start"]))
+        joined = []
+        for m in moments:
+            p = joined[-1] if joined else None
+            if p and p["video_id"] == m["video_id"] and m["t_start"] <= p["hi"] + MERGE_SEC \
+                    and min(p["score"], m["score"]) >= same_event * max(p["score"], m["score"]) \
+                    and "speech" not in (p["sources"][0], m["sources"][0]):
+                best = max(p, m, key=lambda x: (x["score"], x["raw"]))
+                joined[-1] = {**best, "t_start": p["t_start"], "t_end": max(p["t_end"], m["t_end"]),
+                              "hi": max(p["hi"], m["hi"]),
+                              "sources": list(dict.fromkeys(p["sources"] + m["sources"])),
+                              "text": best["text"] or p["text"] or m["text"]}
+            else:
+                joined.append(m)
+        moments = sorted(joined, key=lambda m: (-m["score"], -m["raw"]))
+        for m in moments:
+            m["weak"] = m["score"] < WEAK
+        return moments[:k]
+
+    def _colour_check(self, query, emb):
+        """CLIP finds "yellow car" in any car, so mark down crops that fit another colour better."""
+        variants = colour_variants(query)
+        if not variants:
+            return np.ones(emb.shape[:-1], np.float32)
+        sims = emb @ normalize(list(self.clip.embed(variants))).T
+        lead = sims[..., 0] - sims[..., 1:].max(axis=-1)
+        return np.clip(1 + (lead + 0.005) / 0.04, 0.3, 1)
+
+    def _object_scores(self, query, raw):
+        labels, certain = query_labels(query)
+        score = rescale(raw, VISUAL_RANGE)
+        if not labels:
+            return score
+        match = np.array([o["label"] in labels for o in self.objects])
+        motion = np.array([o["label"] == "motion" for o in self.objects])
+        if certain:  # just "car" or "person": trust the detector over CLIP
+            conf = np.array([o["conf"] for o in self.objects])
+            sure = np.array([o["label"] in certain for o in self.objects])
+            return np.where(sure, 0.5 + 0.5 * conf, 0.4 * score)
+        return np.where(match, np.clip(score + 0.1, 0, 1), np.where(motion, score, 0.4 * score))
+
+    @staticmethod
+    def _top(rows, raw, score, source, k, video_id):
+        order = np.lexsort((-raw, -score))
+        out = []
+        for i in order:
+            if video_id is None or rows[i]["video_id"] == video_id:
+                out.append({**rows[i], "score": float(score[i]), "raw": float(raw[i]), "source": source})
+                if len(out) == k * 5:  # extra, since neighbours merge into one moment
+                    break
+        return out
+
+
