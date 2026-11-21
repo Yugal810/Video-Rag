@@ -517,3 +517,40 @@ class Searcher:
         return out
 
 
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("index")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--every", type=float, default=1.0, help="seconds between sampled frames")
+    p.add_argument("--speech", action="store_true", help="also transcribe and search the audio")
+    p.add_argument("--start", type=lambda s: datetime.fromisoformat(s).isoformat(" "),
+                   help='recording start, e.g. "2026-12-27 08:30:00" (default: read from the file name)')
+    p.add_argument("--whisper", default="base", help="tiny, base, small, medium, ...")
+    p.add_argument("--language", help="spoken language code such as en or hi (default: detect)")
+    p = sub.add_parser("search")
+    p.add_argument("query")
+    p.add_argument("-k", type=int, default=8)
+    p.add_argument("--mode", choices=["all", "visual", "speech"], default="all")
+    sub.add_parser("list")
+    a = ap.parse_args()
+
+    if a.cmd == "index":
+        sys.exit(1 if index(a.paths, a.every, a.speech, a.whisper, a.language, a.start) else 0)
+    if a.cmd == "search":
+        results = Searcher().search(a.query, a.k, a.mode)
+        if not results:
+            print("Nothing indexed yet, or no results.")
+        for m in results:
+            print(f"{m['time']}{'  [' + m['clock'] + ']' if m['clock'] else ''}  (span {hms(m['t_start'])} - {hms(m['t_end'])})  {m['score']:.2f}{' (weak)' if m['weak'] else ''}  "
+                  f"[{'+'.join(m['sources'])}]  {Path(m['video']).name}"
+                  + (f"\n    \"{m['text']}\"" if m["text"] else ""))
+    if a.cmd == "list":
+        for r in connect().execute("SELECT * FROM videos ORDER BY id"):
+            print(f"{hms(r['duration'])}  visual={'yes' if r['visual_done'] else 'no'}  "
+                  f"speech={'yes' if r['speech_done'] else 'no'}  {r['path']}")
+
+
+if __name__ == "__main__":
+    main()
