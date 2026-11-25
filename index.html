@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video search</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d5d9de, #353a41); --dim: light-dark(#5a636e, #9aa4b0); --accent: light-dark(#0b62c4, #6cb0ff); }
+  * { box-sizing: border-box; }
+  body { font: 16px/1.45 system-ui, sans-serif; margin: 0 auto; padding: 20px; max-width: 1200px; background: light-dark(#fff, #16181c); }
+  form { display: flex; gap: 8px; flex-wrap: wrap; }
+  input, select, button { font: inherit; padding: 9px 12px; border: 1px solid var(--line); border-radius: 6px; }
+  input { flex: 1 1 300px; }
+  select { max-width: 260px; }
+  button[type=submit] { background: var(--accent); color: light-dark(#fff, #10151c); border-color: transparent; cursor: pointer; }
+  video { width: 100%; max-height: 55vh; background: #000; border-radius: 6px; margin-top: 16px; }
+  #status { color: var(--dim); margin: 14px 0; }
+  #results { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
+  .hit { text-align: left; padding: 0; background: none; color: inherit; cursor: pointer; overflow: hidden; }
+  .hit:hover, .hit:focus-visible, .hit.on { border-color: var(--accent); outline: none; }
+  .hit img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; }
+  .hit div { padding: 8px 10px; }
+  .hit b { font-size: 18px; font-variant-numeric: tabular-nums; }
+  .hit small { display: block; color: var(--dim); overflow-wrap: anywhere; }
+  .weak { opacity: .6; }
+</style>
+</head>
+<body>
+<form id="form">
+  <input id="q" aria-label="Search" placeholder="What are you looking for? e.g. red car, person with a backpack, cyclist" autofocus required>
+  <select id="mode" aria-label="Search in">
+    <option value="all">Seen or said</option><option value="visual">Seen</option><option value="speech">Said</option>
+  </select>
+  <select id="video" aria-label="Video"><option value="">All videos</option></select>
+  <button type="submit">Search</button>
+</form>
+<video id="player" controls hidden></video>
+<p id="status" role="status"></p>
+<div id="results"></div>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text ?? ""; return e; };
+
+fetch("/api/videos").then(r => r.json()).then(vs => {
+  for (const v of vs) { const o = el("option", `${v.name} (${v.duration})`); o.value = v.id; $("video").append(o); }
+  if (!vs.length) $("status").textContent = "No videos indexed yet. Run: python vrag.py index <folder>";
+});
+
+const player = $("player");
+const unplayable = new Set();   // videos whose format this browser can't show
+let hit = null, loaded = null;
+
+function play(h, card) {
+  document.querySelectorAll(".on").forEach(c => c.classList.remove("on"));
+  card.classList.add("on");
+  hit = h;
+  player.hidden = false;
+  if (unplayable.has(h.video_id)) return playClip();
+  if (loaded === h.video_id) seek();
+  else { loaded = h.video_id; player.src = "/video/" + h.video_id; }
+  player.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+function seek() { player.currentTime = hit.t; player.play().catch(() => {}); }
+function playClip() {
+  loaded = "clip";
+  player.src = `/clip/${hit.video_id}?t=${hit.t}`;
+  $("status").textContent = "This format doesn't play in browsers, so here is a converted 20-second clip around the match.";
+  player.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+player.addEventListener("loadedmetadata", () => {
+  if (loaded === "clip") player.play().catch(() => {});
+  else if (!player.videoWidth) { unplayable.add(hit.video_id); playClip(); }  // sound but no picture
+  else seek();
+});
+player.addEventListener("error", () => {
+  if (loaded === "clip") { $("status").textContent = "This clip couldn't be converted. Open the video in VLC and jump to the time shown."; return; }
+  unplayable.add(hit.video_id);
+  playClip();
+});
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("status").textContent = "Searching…";
+  const args = new URLSearchParams({ q: $("q").value, mode: $("mode").value });
+  if ($("video").value) args.set("video", $("video").value);
+  try {
+    const r = await fetch("/api/search?" + args);
+    if (!r.ok) throw new Error(r.status);
+    const hits = await r.json();
+    $("results").replaceChildren(...hits.map(h => {
+      const card = el("button"); card.type = "button"; card.className = "hit" + (h.weak ? " weak" : "");
+      const img = el("img"); img.src = `/thumb/${h.video_id}?t=${h.t}` + (h.box ? `&box=${h.box}` : ""); img.alt = ""; img.loading = "lazy";
+      const info = el("div");
+      info.append(el("b", h.time));
+      if (h.clock) info.append(el("small", h.clock));
+      info.append(el("small", h.video),
+        el("small", `${h.sources.map(s => s === "speech" ? "said" : s === "object" ? (h.label === "motion" ? "movement" : h.label || "object") : "scene").join(" + ")}, score ${h.score.toFixed(2)}${h.weak ? " (weak match)" : ""}`));
+      if (h.text) info.append(el("small", `“${h.text}”`));
+      card.append(img, info);
+      card.onclick = () => play(h, card);
+      return card;
+    }));
+    const strong = hits.filter(h => !h.weak).length;
+    $("status").textContent = !hits.length ? "No results." : strong ? `${strong} likely match${strong > 1 ? "es" : ""}` : "No confident match. These are the closest moments.";
+    history.replaceState(null, "", "?q=" + encodeURIComponent($("q").value));
+  } catch (err) { $("status").textContent = `Search failed (${err.message}). Is app.py still running?`; }
+});
+const initial = new URLSearchParams(location.search).get("q");
+if (initial) { $("q").value = initial; $("form").requestSubmit(); }
+</script>
+</body>
+</html>
