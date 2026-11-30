@@ -26,6 +26,31 @@ Indexing options:
 
 To re-index with different options, delete `data/index.db` first.
 
+## Java backend
+
+`backend/` is a Spring Boot API in front of the Python service. Java handles the web page, input checks,
+errors and video streaming; Python runs the AI models and the search.
+
+    Browser --> Java, port 8080 --> Python, port 8000 --> index and models
+
+It needs JDK 25 or newer. Start both, in two terminals:
+
+    .venv\Scripts\python app.py
+
+    cd backend
+    .\mvnw spring-boot:run
+
+Then open http://127.0.0.1:8080. `.\mvnw test` runs the tests. Settings are in
+`backend/src/main/resources/application.properties`.
+
+| Endpoint | Returns |
+| :-- | :-- |
+| `GET /api/videos` | Indexed videos |
+| `GET /api/search?q=&k=&mode=&video=` | Matching events; `mode` is `all`, `visual` or `speech` |
+| `GET /video/{id}` | The video file, with seeking |
+| `GET /clip/{id}?t=` | A converted clip, for formats browsers can't play |
+| `GET /thumb/{id}?t=&box=` | A frame, optionally with a box drawn on it |
+
 ## How it works
 
 1. One frame per second is sampled. Frames where nothing moved are skipped.
